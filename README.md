@@ -703,6 +703,16 @@ UCRT（`api-ms-win-crt-*`，Windows 10 起随系统提供），产物也不链 C
 
 ## 版本历史
 
+### v1.0.11 (2026-12-02)
+- 日志体系修复与保留策略（基于多实例运行日志全量审查）：
+  - **断线状态修复**：重连成功后不清除 `last_disconnect_reason`/`disconnect_time`，叠加 `after_disconnect` 的 `is_none()` 守卫，导致首次断线后 downtime 永久累计、重连原因永远陈旧。`on_connect_success` 现重置两字段（调用顺序保证 `log_reconnect(downtime)` 先取值再清除）
+  - **错误可追溯**：新增 `[ERR]` 日志级别，连接/重连失败、`ManagerEvent::Error` 统一走新抽出的 `report_session_err`——写肇事 session 自身回看缓冲与日志，仅前台写终端（修掉后台错误裸写共享终端的残留）；新增解码遥测：服务端坏字节行累计首次+每 1000 行上报一次 `[ERR]`，不写终端
+  - **Lua 日志分类统一**：`[GPS]`/`[GPS-MATCH]`/`[DEBUG` 前缀此前在两条 drain 路径（Data 事件触发器上下文与定时器/轮询上下文）归类不一致，同一条消息会按到达时机落不同标签；新增 `Logger::log_lua_output` 统一入口
+  - **句柄缓存**：日志文件句柄按 (session, 小时) 缓存，不再每行 open/close；小时滚动自动换句柄，写失败丢句柄下条重开，`forget_session` 同步回收
+  - **全局保留策略**：新增 `log_retention_days`（默认 7）与 `log_max_total_mb`（默认 4096）配置，每日至多扫描一次：先删超龄日志，再按总量从最旧删起；当前小时文件（本实例与其它实例的活跃写入目标）永不删；`0` 可分别禁用；只匹配 `<session>_YYMMDD_HH.log` 命名，不碰其它文件
+  - **启动横幅**：每次启动向广播日志写入版本/pid/profiles，便于日志回溯版本问题
+  - **panic 脱敏闭环**：panic 通道的独立 Logger 此前从未登记凭据，脱敏空转；`App::new` 与 `/profile load` 登记、`/close` 清除，与主 Logger 同步
+
 ### v1.0.10 (2026-11-27)
 - 新增 macOS Apple Silicon 预编译产物 `RustLuaMud-macos-arm64.tar.gz`（`aarch64-apple-darwin`），nightly 与 stable 双通道、GitHub 与 Gitee 同步。Darwin SDK 与链接器不可自由再分发，只能在 `macos-15` 原生 runner 上构建；显式钉 `MACOSX_DEPLOYMENT_TARGET=11.0`，否则 `ld` 按构建机系统版本写 `minos` 抬高运行下限。发布前用 `file`/`lipo -archs`/实跑 `--version` 做 smoke 校验，失败由 `needs` 挡住发版；`ci.yml` 增 `test-macos` job，完整测试套件在 Darwin arm64 跑通。产物为 ad-hoc 签名、未走 Apple 公证，浏览器下载后需清除 `com.apple.quarantine`（最低 macOS 11；Intel Mac 无预编译，需源码编译）
 - `bootstrap.sh` 平台检测修正：`detect_arch` 从只看 `uname -m` 改为先 `uname -s` 再 `uname -m`，此前 Apple Silicon 上会拼出 `linux-aarch64` 的不存在 URL；不支持的平台（Intel Mac、ARM64 Linux、未知系统）错误提示改走 `>&2`——原 `echo` 走 stdout 被 `ARCH=$(detect_arch)` 的命令替换吞掉，只剩静默 `exit 1`；macOS 解压后自动清除隔离标记；下载失败时若为 macOS 且非 nightly，提示该 stable 版本可能不含 macOS 产物并指引改用 `--nightly`
