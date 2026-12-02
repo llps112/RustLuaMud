@@ -14,6 +14,8 @@ pub enum ManagerEvent {
     StateChange(SessionId, SessionState, u64),
     /// 某连接出错 (session_id, error)
     Error(SessionId, String),
+    /// 某连接解码坏字节行累计 (session_id, 累计行数)，app 层落 [ERR] 日志
+    DecodeErrors(SessionId, u64),
 }
 
 /// 最大连接数（Alt+0~9 覆盖 10 个）
@@ -166,6 +168,9 @@ impl ConnectionManager {
                         ManagerEvent::StateChange(session_id, state, generation)
                     }
                     SessionEvent::Error(err) => ManagerEvent::Error(session_id, err),
+                    SessionEvent::DecodeErrors(count) => {
+                        ManagerEvent::DecodeErrors(session_id, count)
+                    }
                 };
                 if event_tx.send(mgr_event).await.is_err() {
                     break;

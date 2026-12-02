@@ -45,6 +45,8 @@ pub enum SessionEvent {
     /// 状态变更（附连接代际号：app 层与当前代际比对，丢弃旧连接残留任务的过期事件）
     StateChange(SessionState, u64),
     Error(String),
+    /// 解码坏字节行累计计数（首次及每 1000 行上报一次，app 层落 [ERR] 日志）
+    DecodeErrors(u64),
 }
 
 /// 编码类型
@@ -155,10 +157,25 @@ pub struct Session {
     pub timer_cancel_tx: Option<oneshot::Sender<()>>,
 }
 
-/// 将 GBK 字节解码为 UTF-8 字符串
-fn decode_gbk(bytes: &[u8]) -> String {
-    let (cow, _encoding_used, _had_errors) = encoding_rs::GBK.decode(bytes);
-    cow.into_owned()
+/// 将 GBK 字节解码为 UTF-8 字符串，返回 (文本, 是否出现坏字节)。
+/// had_errors 不再丢弃：服务端字节损坏/编码不匹配需要可观测（实测 U+FFFD 广播行
+/// 全部来自服务端名字段损坏，旧实现对此毫无感知）。
+fn decode_gbk_checked(bytes: &[u8]) -> (String, bool) {
+    let (cow, _encoding_used, had_errors) = encoding_rs::GBK.decode(bytes);
+    (cow.into_owned(), had_errors)
+}
+
+/// 解码一行服务器数据，返回 (文本, 是否出现坏字节)。
+/// UTF-8 侧以 from_utf8_lossy 返回 Owned 为坏字节判据，零额外分配。
+fn decode_line(bytes: &[u8], encoding: &Encoding) -> (String, bool) {
+    match encoding {
+        Encoding::Gbk => decode_gbk_checked(bytes),
+        Encoding::Utf8 => {
+            let cow = String::from_utf8_lossy(bytes);
+            let had_errors = matches!(cow, std::borrow::Cow::Owned(_));
+            (cow.into_owned(), had_errors)
+        }
+    }
 }
 
 /// 将 UTF-8 字符串编码为 GBK 字节
@@ -419,6 +436,8 @@ impl Session {
 
             // 按字节读取行，避免 UTF-8 解码问题
             let mut byte_buf: Vec<u8> = Vec::with_capacity(4096);
+            // 解码坏字节行累计：首次及每 1000 行上报一次（节流，防刷屏）
+            let mut decode_err_lines: u64 = 0;
 
             loop {
                 byte_buf.clear();
@@ -455,12 +474,20 @@ impl Session {
                                             // 先过滤 telnet IAC 协议字节
                                             let cleaned = strip_telnet_iac(&byte_buf);
                                             if !cleaned.is_empty() {
-                                                let line_str = match encoding {
-                                                    Encoding::Gbk => decode_gbk(&cleaned),
-                                                    Encoding::Utf8 => {
-                                                        String::from_utf8_lossy(&cleaned).into_owned()
+                                                let (line_str, had_errors) =
+                                                    decode_line(&cleaned, &encoding);
+                                                if had_errors {
+                                                    decode_err_lines += 1;
+                                                    if decode_err_lines == 1
+                                                        || decode_err_lines.is_multiple_of(1000)
+                                                    {
+                                                        let _ = event_tx_read
+                                                            .send(SessionEvent::DecodeErrors(
+                                                                decode_err_lines,
+                                                            ))
+                                                            .await;
                                                     }
-                                                };
+                                                }
                                                 let _ =
                                                     event_tx_read.send(SessionEvent::Data(line_str)).await;
                                             }
@@ -499,10 +526,15 @@ impl Session {
                 }
 
                 // 解码行数据
-                let line_str = match encoding {
-                    Encoding::Gbk => decode_gbk(&cleaned),
-                    Encoding::Utf8 => String::from_utf8_lossy(&cleaned).into_owned(),
-                };
+                let (line_str, had_errors) = decode_line(&cleaned, &encoding);
+                if had_errors {
+                    decode_err_lines += 1;
+                    if decode_err_lines == 1 || decode_err_lines.is_multiple_of(1000) {
+                        let _ = event_tx_read
+                            .send(SessionEvent::DecodeErrors(decode_err_lines))
+                            .await;
+                    }
+                }
 
                 let _ = event_tx_read.send(SessionEvent::Data(line_str)).await;
             }
@@ -652,10 +684,15 @@ impl Session {
         delay.min(self.reconnect_max_secs)
     }
 
-    /// 连接成功后重置重连统计
+    /// 连接成功后重置重连统计，并清除断线原因与时间。
+    /// 不清除的话：after_disconnect 的 is_none 守卫会跳过后续断线的原因/时间更新，
+    /// downtime 从首次断线起累计（实测 28 天），陈旧 reason 还会污染 Lua OnDisconnect。
+    /// 调用方先 log_reconnect(downtime) 再调本方法，清除不影响本次停机时长记录。
     pub fn on_connect_success(&mut self) {
         self.reconnect_attempt = 0;
         self.reconnect_count += 1;
+        self.last_disconnect_reason = None;
+        self.disconnect_time = None;
     }
 
     /// 重连失败后递增尝试次数
@@ -684,15 +721,16 @@ mod tests {
     #[test]
     fn test_decode_gbk_ascii() {
         let bytes = b"hello";
-        assert_eq!(decode_gbk(bytes), "hello");
+        assert_eq!(decode_gbk_checked(bytes).0, "hello");
     }
 
     #[test]
     fn test_decode_gbk_chinese() {
         // GBK 编码的 "你好" = 0xC4 0xE3 0xBA 0xC3
         let bytes: &[u8] = &[0xC4, 0xE3, 0xBA, 0xC3];
-        let result = decode_gbk(bytes);
-        assert_eq!(result, "你好");
+        let result = decode_gbk_checked(bytes);
+        assert_eq!(result.0, "你好");
+        assert!(!result.1, "合法 GBK 不应报坏字节");
     }
 
     #[test]
@@ -700,8 +738,8 @@ mod tests {
         // "hi你好" = "hi" + GBK "你好"
         let mut bytes: Vec<u8> = b"hi".to_vec();
         bytes.extend_from_slice(&[0xC4, 0xE3, 0xBA, 0xC3]);
-        let result = decode_gbk(&bytes);
-        assert_eq!(result, "hi你好");
+        let result = decode_gbk_checked(&bytes);
+        assert_eq!(result.0, "hi你好");
     }
 
     #[test]
@@ -1261,7 +1299,7 @@ mod tests {
 
     #[test]
     fn test_decode_gbk_empty() {
-        assert_eq!(decode_gbk(&[]), "");
+        assert_eq!(decode_gbk_checked(&[]).0, "");
     }
 
     #[test]
@@ -1273,8 +1311,55 @@ mod tests {
     fn test_decode_gbk_invalid_bytes() {
         // Invalid GBK bytes should not panic
         let bytes: &[u8] = &[0x80, 0x81];
-        let result = decode_gbk(bytes);
-        assert!(!result.is_empty()); // encoding_rs replaces invalid with ?
+        let result = decode_gbk_checked(bytes);
+        assert!(!result.0.is_empty()); // encoding_rs replaces invalid with ?
+    }
+
+    #[test]
+    fn test_decode_gbk_checked_reports_errors() {
+        // ⑧ 回归：坏字节必须被报告，不再静默丢弃 had_errors
+        // 0xFF 不是合法 GBK 首字节
+        let (text, had_errors) = decode_gbk_checked(&[0xFF]);
+        assert!(had_errors, "非法 GBK 字节应报 had_errors");
+        assert!(text.contains('\u{FFFD}'), "坏字节应替换为 U+FFFD");
+        // 合法 ASCII 不报错
+        assert!(!decode_gbk_checked(b"ok").1);
+    }
+
+    #[test]
+    fn test_decode_line_utf8_errors() {
+        // UTF-8 侧同样报告坏字节（from_utf8_lossy Owned 判据）
+        let (text, had_errors) = decode_line(&[0xFF, 0xFE], &Encoding::Utf8);
+        assert!(had_errors);
+        assert!(text.contains('\u{FFFD}'));
+        let (ok_text, ok_flag) = decode_line("你好".as_bytes(), &Encoding::Utf8);
+        assert!(!ok_flag);
+        assert_eq!(ok_text, "你好");
+        // GBK 路径经 decode_line 与 decode_gbk_checked 一致
+        let (gbk_text, gbk_flag) = decode_line(&[0xC4, 0xE3, 0xBA, 0xC3], &Encoding::Gbk);
+        assert_eq!(gbk_text, "你好");
+        assert!(!gbk_flag);
+    }
+
+    #[test]
+    fn test_on_connect_success_clears_disconnect_state() {
+        // ① 回归：重连成功后必须清除断线原因/时间，否则 after_disconnect 的
+        // is_none 守卫使后续断线复用陈旧 reason，downtime 从首次断线起累计
+        let config = make_test_config("test", 4000);
+        let mut session = Session::new(SessionId(1), &config);
+        session.set_disconnect_reason("heartbeat_timeout".to_string());
+        session.on_connect_success();
+        assert!(session.last_disconnect_reason.is_none());
+        assert!(session.disconnect_time.is_none());
+        assert_eq!(session.downtime_secs(), 0);
+        // 重连后的新断线应能重新记录原因与时间（而非被守卫跳过）
+        session.set_disconnect_reason("disconnected".to_string());
+        assert_eq!(
+            session.last_disconnect_reason.as_deref(),
+            Some("disconnected")
+        );
+        assert!(session.disconnect_time.is_some());
+        assert!(session.downtime_secs() < 2);
     }
 
     #[test]

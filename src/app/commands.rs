@@ -225,6 +225,8 @@ impl App {
                             });
                         if !name_still_used {
                             self.logger.forget_session(&name);
+                            // panic 通道同步清除，防止凭据登记只增不减
+                            crate::log::panic_hook::forget_session(&name);
                         }
                         self.update_status_bar()?;
                         if self.manager.session_count() > 0 {
@@ -749,6 +751,11 @@ impl App {
                     // 登记凭据，避免脚本发送登录命令时明文落盘
                     self.logger
                         .set_session_secrets(&conn_config.name, &conn_config.credential_secrets());
+                    // panic 通道的 Logger 独立于 App，须同步登记，否则 log_panic 脱敏空转
+                    crate::log::panic_hook::register_session_secrets(
+                        &conn_config.name,
+                        &conn_config.credential_secrets(),
+                    );
 
                     let loading_msg = format!(
                         "[系统] 正在从配置文件加载角色 '{}' 并连接 ({}:{})",

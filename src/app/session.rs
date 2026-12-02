@@ -100,8 +100,14 @@ impl App {
                 }
             }
             Err(e) => {
-                let msg = format!("[系统] 重连 {} ({}) 失败: {}", display_pos, name, e);
-                self.terminal.append_output(&msg)?;
+                // 重连失败必须落盘：headless 模式终端输出被丢弃，只写终端事后无从追溯。
+                // 沿用发送错误的会话隔离模式：肇事 session 自身缓冲 + [ERR] 日志，仅前台写终端
+                self.report_session_err(
+                    session_id,
+                    "重连错误",
+                    &e.to_string(),
+                    crate::log::LogCategory::Error,
+                )?;
                 // 状态回退到 Disconnected
                 if let Some(session) = self.manager.get_mut_by_id(session_id) {
                     session.state = crate::connection::SessionState::Disconnected;
@@ -116,10 +122,19 @@ impl App {
                     if let Some(session) = self.manager.get_mut_by_id(session_id) {
                         session.on_reconnect_failure();
                     }
-                    self.terminal.append_output(&format!(
-                        "[系统] {} 秒后再次尝试重连 {}...",
-                        backoff, name
-                    ))?;
+                    let retry_msg = format!("[系统] {} 秒后再次尝试重连 {}...", backoff, name);
+                    let cap = self.config.general.scroll_buffer;
+                    if let Some(session) = self.manager.get_mut_by_id(session_id) {
+                        super::events::push_session_output_capped(
+                            &mut session.output_lines,
+                            &retry_msg,
+                            cap,
+                        );
+                    }
+                    if session_id == self.manager.foreground_id {
+                        self.terminal.append_output(&retry_msg)?;
+                    }
+                    self.logger.log_debug(&name, &retry_msg);
                     let tx = self.reconnect_tx.clone();
                     tokio::spawn(async move {
                         tokio::time::sleep(tokio::time::Duration::from_secs(backoff)).await;
@@ -502,6 +517,19 @@ impl App {
     /// 修复前：裸 `terminal.append_output("[发送错误] {e}")` 既无角色标签、又无条件写共享前台
     /// 终端，导致 10 开场景下任一后台角色发送失败都会污染当前前台视图，且无法归因。
     fn report_send_err(&mut self, session_id: SessionId, kind: &str, err: &str) -> io::Result<()> {
+        self.report_session_err(session_id, kind, err, crate::log::LogCategory::Debug)
+    }
+
+    /// 会话级错误报告统一出口：带 `连接 N (角色名)` 标签，只落**肇事 session 自己**的
+    /// 回看缓冲与日志，仅当它就是当前前台时才写终端。category 决定落盘级别：
+    /// 发送错误走 Debug（历史行为），连接/重连错误走 Error（[ERR]，headless 可追溯）。
+    pub(crate) fn report_session_err(
+        &mut self,
+        session_id: SessionId,
+        kind: &str,
+        err: &str,
+        category: crate::log::LogCategory,
+    ) -> io::Result<()> {
         let pos = self.manager.display_number_of(session_id);
         let cap = self.config.general.scroll_buffer;
         let is_fg = should_show_send_err(session_id, self.manager.foreground_id);
@@ -519,8 +547,11 @@ impl App {
         if show_in_terminal {
             self.terminal.append_output(&msg)?;
         }
-        self.logger
-            .log_debug(&log_name, &crate::ui::AnsiParser::strip_ansi(&msg));
+        self.logger.log_cat(
+            &log_name,
+            category,
+            &crate::ui::AnsiParser::strip_ansi(&msg),
+        );
         Ok(())
     }
 
@@ -800,16 +831,9 @@ impl App {
         // 预取 cap：下面对 self.manager 可变借用期间不能再读 self.config 字段，先取出为局部量
         let cap = self.config.general.scroll_buffer;
         for msg in logs {
-            // 日志写入文件（剥离 ANSI 码），根据前缀分类
+            // 日志写入文件（剥离 ANSI 码），经统一分类入口（与触发器路径一致）
             let clean = crate::ui::AnsiParser::strip_ansi(&msg);
-            if clean.starts_with("[GPS-MATCH]")
-                || clean.starts_with("[GPS]")
-                || clean.starts_with("[DEBUG")
-            {
-                self.logger.log_debug(&name, &clean);
-            } else {
-                self.logger.log(&name, &clean);
-            }
+            self.logger.log_lua_output(&name, &clean);
             // 如果是前台连接，也在终端显示（保留 ANSI 码以显示颜色）
             if is_foreground {
                 if buffer {

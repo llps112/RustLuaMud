@@ -249,7 +249,9 @@ impl App {
                         .unwrap_or_default();
                     for msg in &pending_lua_logs {
                         let clean = crate::ui::AnsiParser::strip_ansi(msg);
-                        self.logger.log(&name, &clean);
+                        // 统一分类入口：触发器回调里的 Note("[DEBUG ...") 与定时器路径
+                        // 落同一标签（旧实现此处无条件落 OUT，调试输出全部落错标签）
+                        self.logger.log_lua_output(&name, &clean);
                     }
                 }
 
@@ -419,14 +421,24 @@ impl App {
                 }
             }
             ManagerEvent::Error(id, err) => {
+                // 连接错误必须落盘：headless 模式终端输出被丢弃，只写终端事后无从追溯。
+                // 沿用发送错误的会话隔离模式：肇事 session 自身缓冲 + [ERR] 日志，
+                // 仅前台写终端，杜绝后台角色错误串到当前前台视图
+                self.report_session_err(id, "错误", &err, crate::log::LogCategory::Error)?;
+            }
+            ManagerEvent::DecodeErrors(id, count) => {
+                // 解码坏字节遥测：只落盘不写终端（服务端广播字节损坏属低频噪声，
+                // 读任务已按首次+每 1000 行节流）
                 let name = self
                     .manager
                     .get_by_id(id)
                     .map(|s| s.name.clone())
-                    .unwrap_or_else(|| "未知".to_string());
-                let display_pos = self.manager.display_number_of(id);
-                self.terminal
-                    .append_output(&format!("[错误] 连接 {} ({}): {}", display_pos, name, err))?;
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| "system".to_string());
+                self.logger.log_error(
+                    &name,
+                    &format!("解码坏字节累计 {} 行（服务端字节损坏或编码不匹配）", count),
+                );
             }
         }
         Ok(())

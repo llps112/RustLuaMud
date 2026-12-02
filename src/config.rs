@@ -14,6 +14,13 @@ pub struct GeneralConfig {
     pub profile_dir: String,
     #[serde(default = "default_log_rotation_count")]
     pub log_rotation_count: usize,
+    /// 全局日志保留天数（按文件名日期），超龄删除；0 = 禁用。
+    /// 按 session 的轮转只覆盖当前配置内的会话，已下线会话日志需全局兜底
+    #[serde(default = "default_log_retention_days")]
+    pub log_retention_days: u64,
+    /// 日志目录总大小上限（MB），超出时从最旧开始删除；0 = 禁用
+    #[serde(default = "default_log_max_total_mb")]
+    pub log_max_total_mb: u64,
 }
 
 fn default_scroll_buffer() -> usize {
@@ -28,6 +35,12 @@ fn default_profile_dir() -> String {
 fn default_log_rotation_count() -> usize {
     24
 }
+fn default_log_retention_days() -> u64 {
+    7
+}
+fn default_log_max_total_mb() -> u64 {
+    4096
+}
 
 #[allow(clippy::derivable_impls)]
 impl Default for GeneralConfig {
@@ -37,6 +50,8 @@ impl Default for GeneralConfig {
             log_dir: default_log_dir(),
             profile_dir: default_profile_dir(),
             log_rotation_count: default_log_rotation_count(),
+            log_retention_days: default_log_retention_days(),
+            log_max_total_mb: default_log_max_total_mb(),
         }
     }
 }
@@ -781,6 +796,20 @@ mod tests {
         assert_eq!(config.log_dir, "logs");
         assert_eq!(config.profile_dir, "profiles");
         assert_eq!(config.log_rotation_count, 24);
+        assert_eq!(config.log_retention_days, 7);
+        assert_eq!(config.log_max_total_mb, 4096);
+    }
+
+    #[test]
+    fn test_general_config_retention_serde_defaults() {
+        // 只给部分字段，保留策略应走 serde 默认值；显式配置 0 可禁用
+        let partial: GeneralConfig = toml::from_str("scroll_buffer = 100").unwrap();
+        assert_eq!(partial.log_retention_days, 7);
+        assert_eq!(partial.log_max_total_mb, 4096);
+        let disabled: GeneralConfig =
+            toml::from_str("log_retention_days = 0\nlog_max_total_mb = 0").unwrap();
+        assert_eq!(disabled.log_retention_days, 0);
+        assert_eq!(disabled.log_max_total_mb, 0);
     }
 
     #[test]

@@ -63,6 +63,22 @@ pub fn set_current_session(name: &str) {
     }
 }
 
+/// 登记 session 凭据到 panic 通道的 Logger（与 App logger 的 set_session_secrets 同步调用）。
+/// PANIC_CONTEXT 内的 Logger 独立于 App 的 Logger，不登记的话 log_panic 的 redact
+/// 在空 map 上空转，panic 上下文中的凭据会明文落盘。
+pub fn register_session_secrets(name: &str, secrets: &[String]) {
+    if let Some(ctx) = PANIC_CONTEXT.get() {
+        ctx.logger.set_session_secrets(name, secrets);
+    }
+}
+
+/// 清除 panic 通道的按名登记（与 App logger 的 forget_session 同步调用）
+pub fn forget_session(name: &str) {
+    if let Some(ctx) = PANIC_CONTEXT.get() {
+        ctx.logger.forget_session(name);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,6 +132,35 @@ mod tests {
             let guard = ctx.session_name.lock().unwrap();
             assert_eq!(*guard, "");
         }
+    }
+
+    #[test]
+    fn test_register_session_secrets_redacts_panic_log() {
+        // ⑦ 回归：panic 通道登记凭据后，log_panic 必须脱敏（旧实现独立 Logger
+        // 从未登记，redact 空 map 空转，凭据明文落盘）
+        let _guard = PANIC_HOOK_TEST_LOCK.lock().unwrap();
+        let ctx = ensure_context_initialized();
+        // 共享静态日志目录跨运行残留：session 名必须每次运行唯一，
+        // 否则读到上次运行 forget 后追加的明文行导致误报
+        let sess = format!(
+            "redact_sess_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        register_session_secrets(&sess, &["secret123".to_string()]);
+        ctx.logger.log_panic(&sess, "pwd secret123 leaked", "");
+        let ts = Local::now().format("%y%m%d_%H").to_string();
+        let file = ctx.logger.log_dir().join(format!("{}_{}.log", sess, ts));
+        let content = std::fs::read_to_string(&file).unwrap();
+        assert!(content.contains("***REDACTED***"), "{}", content);
+        assert!(!content.contains("secret123"), "{}", content);
+        // 同步清除：forget 后不再脱敏（与 App logger 行为一致）
+        forget_session(&sess);
+        ctx.logger.log_panic(&sess, "after forget secret123", "");
+        let content2 = std::fs::read_to_string(&file).unwrap();
+        assert!(content2.contains("after forget secret123"), "{}", content2);
     }
 
     #[test]

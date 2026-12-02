@@ -64,6 +64,18 @@ impl Default for TermSettings {
         Self { keep_command: true }
     }
 }
+
+/// 启动横幅：版本 + 进程号 + profiles 目录，写入广播日志（all_*.log）。
+/// 抽成纯函数便于单测锁定版本字段存在。
+fn startup_banner(profile_dir: &str) -> String {
+    format!(
+        "RustLuaMud v{} 启动 (pid={}, profiles={})",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id(),
+        profile_dir
+    )
+}
+
 /// 应用主结构
 pub struct App {
     config: AppConfig,
@@ -93,6 +105,18 @@ impl App {
 
         let logger = Logger::new(&config.general.log_dir, config.general.log_rotation_count);
 
+        // 全局日志保留策略：已下线会话的日志不在按 session 轮转的覆盖范围内，
+        // 需年龄/总量兜底（实测旧会话残留 167 个文件 1.29GB 永不清理）
+        logger.set_global_retention(
+            config.general.log_retention_days,
+            config.general.log_max_total_mb.saturating_mul(1024 * 1024),
+        );
+        // 启动横幅落盘：7×24 长跑期间二进制多次重建，日志必须能自证运行版本
+        logger.log_debug(
+            Logger::BROADCAST_SESSION,
+            &startup_banner(&config.general.profile_dir),
+        );
+
         // 加载配置文件中的连接，并设置各角色的日志保留数量
         for conn_config in &config.connections {
             if let Err(e) = manager.add_connection(conn_config) {
@@ -103,6 +127,11 @@ impl App {
             }
             // 登记凭据（登录密码、SOCKS5 密码），避免脚本发送登录命令时明文落盘
             logger.set_session_secrets(&conn_config.name, &conn_config.credential_secrets());
+            // panic 通道的 Logger 独立于 App，须同步登记，否则 log_panic 脱敏空转
+            crate::log::panic_hook::register_session_secrets(
+                &conn_config.name,
+                &conn_config.credential_secrets(),
+            );
         }
 
         let mut terminal = Terminal::new()?;
@@ -402,5 +431,18 @@ mod tests {
             TermSettings::path("profiles2"),
             Path::new("profiles2").join("terminal.json")
         );
+    }
+
+    #[test]
+    fn test_startup_banner_contains_version_pid_profiles() {
+        // ⑥ 回归：横幅必须含版本/进程号/profiles 目录，日志可自证运行版本
+        let banner = startup_banner("profiles2");
+        assert!(banner.contains(env!("CARGO_PKG_VERSION")), "{}", banner);
+        assert!(
+            banner.contains(&format!("pid={}", std::process::id())),
+            "{}",
+            banner
+        );
+        assert!(banner.contains("profiles=profiles2"), "{}", banner);
     }
 }

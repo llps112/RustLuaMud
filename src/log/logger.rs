@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use chrono::Local;
+use chrono::{Local, NaiveDate};
 
 /// 日志分类
 #[derive(Clone, Copy)]
@@ -20,6 +20,8 @@ pub enum LogCategory {
     Debug,
     /// Rust panic 信息
     Panic,
+    /// 运行期错误（连接错误、重连失败、解码异常等）
+    Error,
     /// 断线事件
     Disconnect,
     /// 重连事件
@@ -34,6 +36,7 @@ impl LogCategory {
             LogCategory::Lua => "LUA",
             LogCategory::Debug => "DBG",
             LogCategory::Panic => "PNC",
+            LogCategory::Error => "ERR",
             LogCategory::Disconnect => "DCN",
             LogCategory::Reconnect => "RCN",
         }
@@ -54,6 +57,15 @@ pub struct Logger {
     /// 没有这张表，每条日志都要重新编译正则、扫描并排序整个日志目录（实测占单条
     /// 写入开销的 98%）。
     last_cleanup_suffix: Mutex<HashMap<String, String>>,
+    /// 按 (session, 小时后缀) 缓存的文件句柄，避免每行日志 open/close
+    /// （实测平均 300+ 行/秒、峰值 1000+ 行/秒，每行一次 open+write+close 纯属浪费）
+    handles: Mutex<HashMap<String, (String, std::fs::File)>>,
+    /// 全局保留策略 (retention_days, max_total_bytes)，0 表示禁用对应维度。
+    /// 按 session 的 cleanup_old_logs 只清理当前配置内的会话，已下线会话的日志
+    /// 会永久残留（实测 167 个旧文件 1.29GB），需要全局年龄/总量兜底。
+    global_retention: Mutex<(u64, u64)>,
+    /// 上次执行全局清理的日期（YYMMDD），每天至多一次
+    last_global_cleanup_day: Mutex<String>,
 }
 
 impl Logger {
@@ -67,7 +79,22 @@ impl Logger {
             per_session_max_files: Mutex::new(HashMap::new()),
             per_session_secrets: Mutex::new(HashMap::new()),
             last_cleanup_suffix: Mutex::new(HashMap::new()),
+            handles: Mutex::new(HashMap::new()),
+            global_retention: Mutex::new((0, 0)),
+            last_global_cleanup_day: Mutex::new(String::new()),
         }
+    }
+
+    /// 设置全局日志保留策略：超过 retention_days 天的日志文件删除；
+    /// 目录内日志总大小超过 max_total_bytes 时从最旧开始删除。
+    /// 0 表示禁用对应维度。只匹配 `<session>_YYMMDD_HH.log` 命名，
+    /// 不会触碰脚本自写日志（*.txt）、压缩包与子目录。
+    pub fn set_global_retention(&self, retention_days: u64, max_total_bytes: u64) {
+        let mut g = self
+            .global_retention
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *g = (retention_days, max_total_bytes);
     }
 
     /// 获取当前日志目录（测试断言用）
@@ -131,6 +158,11 @@ impl Logger {
             .unwrap_or_else(|e| e.into_inner())
             .remove(session_name);
         self.last_cleanup_suffix
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_name);
+        // 关闭缓存句柄，下次写入重新打开（与凭据清除同步，防止句柄表只增不减）
+        self.handles
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(session_name);
@@ -255,6 +287,118 @@ impl Logger {
         };
         if rolled_over {
             self.cleanup_old_logs(session_name);
+            self.maybe_global_cleanup(suffix);
+        }
+    }
+
+    /// 跨入新的一天时执行一次全局清理（启动后首条日志也会触发，last 为空串）
+    fn maybe_global_cleanup(&self, suffix: &str) {
+        let (days, cap) = *self
+            .global_retention
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if days == 0 && cap == 0 {
+            return;
+        }
+        let day = &suffix[..6];
+        {
+            let last = self
+                .last_global_cleanup_day
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if last.as_str() == day {
+                return;
+            }
+        }
+        // 成功后才标记日期：read_dir 瞬时失败时下一条日志可重试，而非拖到次日
+        if self.cleanup_global_logs(days, cap) {
+            let mut last = self
+                .last_global_cleanup_day
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *last = day.to_string();
+        }
+    }
+
+    /// 全局清理：按文件名日期删除超龄日志，再按总大小上限从最旧开始删除。
+    /// 多实例共享日志目录时的安全判据：年龄分支只删超龄文件（活跃文件日期必为今天）；
+    /// 总量分支永不删当前小时文件（本实例与其它实例的活跃写入目标），
+    /// 否则句柄缓存下被 unlink 的文件会静默丢日志直到下个整点。
+    /// 返回 false 仅当目录扫描失败（供调用方决定是否重试）。
+    fn cleanup_global_logs(&self, retention_days: u64, max_total_bytes: u64) -> bool {
+        let now = Local::now();
+        let today = now.date_naive();
+        let current_suffix = now.format("%y%m%d_%H").to_string();
+        // 钳制防回绕：u64 极大值 as i64 会变负，使年龄判据对所有文件恒真而删光
+        let retention = retention_days.min(i64::MAX as u64) as i64;
+        let mut kept: Vec<(String, PathBuf, u64)> = Vec::new();
+        let Ok(rd) = fs::read_dir(&self.log_dir) else {
+            return false;
+        };
+        for entry in rd.filter_map(|e| e.ok()) {
+            if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Some(suffix) = Self::log_file_suffix(&name) else {
+                continue;
+            };
+            // 日期非法的文件保守跳过（不删），避免误伤非本程序产物
+            let Some(date) = NaiveDate::parse_from_str(&suffix[..6], "%y%m%d").ok() else {
+                continue;
+            };
+            let path = entry.path();
+            if retention_days > 0 && (today - date).num_days() > retention {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            if max_total_bytes > 0 {
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                kept.push((suffix.to_string(), path, size));
+            }
+        }
+        if max_total_bytes > 0 {
+            let mut total: u64 = kept.iter().map(|(_, _, s)| s).sum();
+            if total > max_total_bytes {
+                // 按时间后缀升序（最旧在前）逐个删除，直到总量达标；
+                // 当前小时文件永不删（活跃写入目标，删了会静默丢日志）
+                kept.sort_by(|a, b| a.0.cmp(&b.0));
+                for (suffix, path, size) in kept {
+                    if total <= max_total_bytes {
+                        break;
+                    }
+                    if suffix == current_suffix {
+                        continue;
+                    }
+                    if fs::remove_file(&path).is_ok() {
+                        total = total.saturating_sub(size);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// 从任意会话日志文件名提取 `YYMMDD_HH` 时间后缀；前缀（会话名）必须非空。
+    /// 与 is_session_log 的区别：不限定具体会话名，供全局清理使用。
+    fn log_file_suffix(file_name: &str) -> Option<&str> {
+        let rest = file_name.strip_suffix(".log")?;
+        let (prefix, hour) = rest.rsplit_once('_')?;
+        let (session, date) = prefix.rsplit_once('_')?;
+        if session.is_empty() {
+            return None;
+        }
+        let hb = hour.as_bytes();
+        let db = date.as_bytes();
+        if hb.len() == 2
+            && hb.iter().all(u8::is_ascii_digit)
+            && db.len() == 6
+            && db.iter().all(u8::is_ascii_digit)
+        {
+            Some(&rest[rest.len() - 9..])
+        } else {
+            None
         }
     }
 
@@ -270,20 +414,48 @@ impl Logger {
     /// 未登记任何凭据时 `redact` 零拷贝直接返回，高频输出不受影响。
     pub fn log_cat(&self, session_name: &str, category: LogCategory, line: &str) {
         let redacted = self.redact(session_name, line);
-        let suffix = Self::timestamp_suffix();
-        let path = self.log_path(session_name, &suffix);
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
-            let timestamp = Local::now().format("%H:%M:%S%.3f");
-            let _ = writeln!(
-                file,
-                "[{}] [{}] {}",
-                timestamp,
-                category.tag(),
-                redacted.trim_end()
-            );
-        }
+        // 只取一次当前时间：suffix 与行内时间戳共用（旧实现每行两次 Local::now）
+        let now = Local::now();
+        let suffix = now.format("%y%m%d_%H").to_string();
+        let timestamp = now.format("%H:%M:%S%.3f");
+        let formatted = format!(
+            "[{}] [{}] {}",
+            timestamp,
+            category.tag(),
+            redacted.trim_end()
+        );
+        self.write_cached(session_name, &suffix, &formatted);
         // 跨入新小时时才清理旧文件（而非每条日志都扫描目录）
         self.cleanup_if_rolled_over(session_name, &suffix);
+    }
+
+    /// 经缓存句柄写入一行：小时滚动时切换新文件，写入失败丢弃句柄待下行重开。
+    /// 不做 BufWriter：7×24 场景下 panic/断电不能丢缓冲行，直写 File 与原实现一致。
+    /// 已知取舍：当前小时文件被外部删除/改名时，写入仍落到旧 inode 直至整点滚动
+    /// （旧实现每行重开可立即重建）；内置清理不会删除当前小时文件，此场景仅人为操作。
+    fn write_cached(&self, session_name: &str, suffix: &str, formatted: &str) {
+        let mut handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        let stale = match handles.get(session_name) {
+            Some((s, _)) => s != suffix,
+            None => true,
+        };
+        if stale {
+            let path = self.log_path(session_name, suffix);
+            match OpenOptions::new().create(true).append(true).open(&path) {
+                Ok(file) => {
+                    handles.insert(session_name.to_string(), (suffix.to_string(), file));
+                }
+                Err(_) => {
+                    handles.remove(session_name);
+                    return;
+                }
+            }
+        }
+        if let Some((_, file)) = handles.get_mut(session_name) {
+            if writeln!(file, "{}", formatted).is_err() {
+                handles.remove(session_name);
+            }
+        }
     }
 
     /// 记录脚本发送的指令。脱敏由 `log_cat` 统一施加。
@@ -299,6 +471,26 @@ impl Logger {
     /// 记录调试信息
     pub fn log_debug(&self, session_name: &str, msg: &str) {
         self.log_cat(session_name, LogCategory::Debug, msg);
+    }
+
+    /// 记录运行期错误（[ERR]）：连接错误、重连失败、解码异常等。
+    /// headless 场景终端输出会被丢弃，错误必须落盘才可追溯。
+    pub fn log_error(&self, session_name: &str, msg: &str) {
+        self.log_cat(session_name, LogCategory::Error, msg);
+    }
+
+    /// Lua 输出落盘的统一分类：[GPS-MATCH]/[GPS]/[DEBUG 前缀归 Debug，其余归 Output。
+    /// 两条 drain 路径（定时器/轮询上下文与触发器上下文）必须都走此方法，
+    /// 否则同一条 Note 会因调用上下文不同而落不同标签（触发器路径曾全部落 OUT）。
+    pub fn log_lua_output(&self, session_name: &str, clean: &str) {
+        if clean.starts_with("[GPS-MATCH]")
+            || clean.starts_with("[GPS]")
+            || clean.starts_with("[DEBUG")
+        {
+            self.log_debug(session_name, clean);
+        } else {
+            self.log(session_name, clean);
+        }
     }
 
     /// 记录断线事件
@@ -932,5 +1124,223 @@ mod tests {
             "forget 后应原样写入: {}",
             content
         );
+    }
+
+    // ============================================================
+    // [ERR] 级别与 Lua 输出统一分类
+    // ============================================================
+
+    #[test]
+    fn test_log_error_writes_err_tag() {
+        let dir = TempDir::new().unwrap();
+        let logger = Logger::new(dir.path().to_str().unwrap(), 5);
+        logger.log_error("sess", "连接失败: timeout");
+        let file = dir.path().join(format!("sess_{}.log", ts()));
+        let content = fs::read_to_string(&file).unwrap();
+        assert!(content.contains("[ERR] 连接失败: timeout"), "{}", content);
+    }
+
+    #[test]
+    fn test_log_error_redacts_registered_secret() {
+        // 错误通道同样经 log_cat 统一脱敏，不得明文落盘
+        let dir = TempDir::new().unwrap();
+        let logger = Logger::new(dir.path().to_str().unwrap(), 5);
+        logger.set_session_secrets("sess", &["secret123".to_string()]);
+        logger.log_error("sess", "login failed secret123");
+        let file = dir.path().join(format!("sess_{}.log", ts()));
+        let content = fs::read_to_string(&file).unwrap();
+        assert!(content.contains("***REDACTED***"), "{}", content);
+        assert!(!content.contains("secret123"), "{}", content);
+    }
+
+    #[test]
+    fn test_log_lua_output_classification() {
+        // ⑨ 回归：两条 drain 路径共用的分类入口，前缀判据与旧 drain_lua_logs 一致
+        let dir = TempDir::new().unwrap();
+        let logger = Logger::new(dir.path().to_str().unwrap(), 5);
+        logger.log_lua_output("sess", "[DEBUG mod_fn] detail");
+        logger.log_lua_output("sess", "[GPS] room=1");
+        logger.log_lua_output("sess", "[GPS-MATCH] hit");
+        logger.log_lua_output("sess", "普通输出");
+        let file = dir.path().join(format!("sess_{}.log", ts()));
+        let content = fs::read_to_string(&file).unwrap();
+        assert!(
+            content.contains("[DBG] [DEBUG mod_fn] detail"),
+            "{}",
+            content
+        );
+        assert!(content.contains("[DBG] [GPS] room=1"), "{}", content);
+        assert!(content.contains("[DBG] [GPS-MATCH] hit"), "{}", content);
+        assert!(content.contains("[OUT] 普通输出"), "{}", content);
+    }
+
+    // ============================================================
+    // 缓存句柄
+    // ============================================================
+
+    #[test]
+    fn test_cached_handle_reopens_after_forget() {
+        // forget_session 关闭句柄后，后续写入应重新打开同一文件追加，不丢行
+        let dir = TempDir::new().unwrap();
+        let logger = Logger::new(dir.path().to_str().unwrap(), 5);
+        logger.log("sess", "before");
+        logger.forget_session("sess");
+        logger.log("sess", "after");
+        let file = dir.path().join(format!("sess_{}.log", ts()));
+        let content = fs::read_to_string(&file).unwrap();
+        assert!(content.contains("before"), "{}", content);
+        assert!(content.contains("after"), "{}", content);
+    }
+
+    #[test]
+    fn test_cached_handle_multi_sessions_interleaved() {
+        // 多会话交错写入各自落各自文件，句柄表不串文件
+        let dir = TempDir::new().unwrap();
+        let logger = Logger::new(dir.path().to_str().unwrap(), 5);
+        for i in 0..5 {
+            logger.log("a", &format!("a{}", i));
+            logger.log("b", &format!("b{}", i));
+        }
+        let ca = fs::read_to_string(dir.path().join(format!("a_{}.log", ts()))).unwrap();
+        let cb = fs::read_to_string(dir.path().join(format!("b_{}.log", ts()))).unwrap();
+        assert_eq!(ca.lines().count(), 5);
+        assert_eq!(cb.lines().count(), 5);
+        assert!(!ca.contains("b0"));
+        assert!(!cb.contains("a0"));
+    }
+
+    // ============================================================
+    // 全局保留策略
+    // ============================================================
+
+    fn days_ago_suffix(days: i64, hour: &str) -> String {
+        let d = Local::now().date_naive() - chrono::Duration::days(days);
+        format!("{}_{}", d.format("%y%m%d"), hour)
+    }
+
+    #[test]
+    fn test_log_file_suffix_parsing() {
+        assert_eq!(
+            Logger::log_file_suffix("mud_alt_260918_10.log"),
+            Some("260918_10")
+        );
+        assert_eq!(
+            Logger::log_file_suffix("all_261202_00.log"),
+            Some("261202_00")
+        );
+        // 非日志文件 / 空会话名 / 时间戳段位数不对 → None
+        assert_eq!(Logger::log_file_suffix("account_x_log.txt"), None);
+        assert_eq!(Logger::log_file_suffix("_260918_10.log"), None);
+        assert_eq!(Logger::log_file_suffix("mud_260918_1.log"), None);
+        assert_eq!(Logger::log_file_suffix("mud_26091_10.log"), None);
+    }
+
+    #[test]
+    fn test_global_cleanup_by_age() {
+        let dir = TempDir::new().unwrap();
+        let logger = Logger::new(dir.path().to_str().unwrap(), 24);
+        // 超龄文件（10 天前）、龄内文件（3 天前）、非日志文件
+        let stale = dir
+            .path()
+            .join(format!("offlinesess_{}.log", days_ago_suffix(10, "00")));
+        let recent = dir
+            .path()
+            .join(format!("offlinesess_{}.log", days_ago_suffix(3, "00")));
+        let not_log = dir.path().join("account_x_log.txt");
+        fs::write(&stale, "old").unwrap();
+        fs::write(&recent, "recent").unwrap();
+        fs::write(&not_log, "script log").unwrap();
+
+        logger.set_global_retention(7, 0);
+        // 首条日志触发 rolled_over → 全局清理
+        logger.log("trigger", "line");
+
+        assert!(!stale.exists(), "超龄日志应被删除");
+        assert!(recent.exists(), "龄内日志应保留");
+        assert!(not_log.exists(), "非日志文件不得触碰");
+    }
+
+    #[test]
+    fn test_global_cleanup_by_total_size() {
+        let dir = TempDir::new().unwrap();
+        let logger = Logger::new(dir.path().to_str().unwrap(), 24);
+        // 两个龄内旧文件各 3000 字节，上限 4000 → 最旧的一个被删
+        let older = dir
+            .path()
+            .join(format!("s_{}.log", days_ago_suffix(2, "00")));
+        let newer = dir
+            .path()
+            .join(format!("s_{}.log", days_ago_suffix(1, "00")));
+        fs::write(&older, vec![b'x'; 3000]).unwrap();
+        fs::write(&newer, vec![b'x'; 3000]).unwrap();
+
+        logger.set_global_retention(0, 4000);
+        logger.log("trigger", "line");
+
+        assert!(!older.exists(), "超总量时应从最旧开始删除");
+        assert!(newer.exists(), "较新文件应保留");
+    }
+
+    #[test]
+    fn test_global_cleanup_size_cap_spares_current_hour() {
+        let dir = TempDir::new().unwrap();
+        let logger = Logger::new(dir.path().to_str().unwrap(), 24);
+        // 当前小时文件 5000 字节已超上限 4000，但它是活跃写入目标，永不删
+        let current = Local::now().format("%y%m%d_%H").to_string();
+        let active = dir.path().join(format!("othersess_{current}.log"));
+        let older = dir
+            .path()
+            .join(format!("s_{}.log", days_ago_suffix(1, "00")));
+        fs::write(&active, vec![b'x'; 5000]).unwrap();
+        fs::write(&older, vec![b'x'; 3000]).unwrap();
+
+        logger.set_global_retention(0, 4000);
+        logger.log("trigger", "line");
+
+        assert!(!older.exists(), "超总量时旧文件应被删");
+        assert!(active.exists(), "当前小时活跃文件即使超总量也不得删除");
+    }
+
+    #[test]
+    fn test_global_cleanup_extreme_retention_no_underflow() {
+        let dir = TempDir::new().unwrap();
+        let logger = Logger::new(dir.path().to_str().unwrap(), 24);
+        let stale = dir
+            .path()
+            .join(format!("s_{}.log", days_ago_suffix(30, "00")));
+        fs::write(&stale, "old").unwrap();
+        // u64 极大值不得回绕为负导致年龄判据恒真而删光
+        logger.set_global_retention(u64::MAX, 0);
+        logger.log("trigger", "line");
+        assert!(stale.exists(), "极大保留天数应钳制而非回绕删光");
+    }
+
+    #[test]
+    fn test_global_cleanup_disabled_by_default() {
+        let dir = TempDir::new().unwrap();
+        let logger = Logger::new(dir.path().to_str().unwrap(), 24);
+        let stale = dir
+            .path()
+            .join(format!("offlinesess_{}.log", days_ago_suffix(30, "00")));
+        fs::write(&stale, "old").unwrap();
+        // 未设置保留策略（默认 0,0）：不删任何文件，存量配置零影响
+        logger.log("trigger", "line");
+        assert!(stale.exists(), "默认禁用时不得删除");
+    }
+
+    #[test]
+    fn test_global_cleanup_runs_once_per_day() {
+        let dir = TempDir::new().unwrap();
+        let logger = Logger::new(dir.path().to_str().unwrap(), 24);
+        logger.set_global_retention(7, 0);
+        logger.log("trigger", "first");
+        // 首次清理后塞入超龄文件，同日内后续写入不应再扫目录删除它
+        let stale = dir
+            .path()
+            .join(format!("s_{}.log", days_ago_suffix(10, "00")));
+        fs::write(&stale, "old").unwrap();
+        logger.log("trigger", "second");
+        logger.log("other", "third");
+        assert!(stale.exists(), "同日不应重复全局清理");
     }
 }
