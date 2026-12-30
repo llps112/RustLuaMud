@@ -703,6 +703,9 @@ UCRT（`api-ms-win-crt-*`，Windows 10 起随系统提供），产物也不链 C
 
 ## 版本历史
 
+### v1.0.12 (2026-12-30)
+- 修复实时渲染（`realtime = true`）下高频输出引发的重绘风暴：tmux 挂机时单个角色高频刷指令会把逐行全屏重绘的转义序列打满单线程 tmux server，导致切换 session 延迟、其他角色刷新变慢。两处改动：① **事件内合帧**——一个 Data 事件的服务器行、一批 `[Lua]` 日志分别收集后一次 `append_output_batch`，不再每行重绘一次；② **帧率上限**——新增 `FrameGate`（50ms 窗口 / 20fps 封顶），内容仍即时入缓冲，仅绘制被限频；主循环 `select!` 以帧门自驱动 `sleep_until` 唤醒，无会话/daemon 场景同样最坏 ~50ms 内呈现。所有立即全量绘制路径（初始化/缩放/切换前台/翻页）绘制后清待刷标志避免重复帧；按键回显不经帧门。附 8 项单元测试（帧门状态机/截止时间/批量等价性/合帧收集过滤）
+
 ### v1.0.11 (2026-12-02)
 - 日志体系修复与保留策略（基于多实例运行日志全量审查）：
   - **断线状态修复**：重连成功后不清除 `last_disconnect_reason`/`disconnect_time`，叠加 `after_disconnect` 的 `is_none()` 守卫，导致首次断线后 downtime 永久累计、重连原因永远陈旧。`on_connect_success` 现重置两字段（调用顺序保证 `log_reconnect(downtime)` 先取值再清除）
