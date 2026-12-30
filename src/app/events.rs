@@ -5,7 +5,8 @@ use std::io::{self, Write};
 
 use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 
-use crate::connection::{ManagerEvent, SessionId, SessionState};
+use crate::connection::{ConnectionManager, ManagerEvent, SessionId, SessionState};
+use crate::log::Logger;
 use crate::ui::AnsiParser;
 
 use super::parse::split_commands;
@@ -127,50 +128,53 @@ impl App {
         // 其他按键交给终端处理
         if let Some(cmd) = self.terminal.handle_key(key) {
             // 用户按了 Enter，提交命令
-            if !cmd.is_empty() {
-                self.terminal
-                    .append_output(&format!("> \x1b[38;2;255;235;59m{}\x1b[0m", cmd))?;
-                // 处理内置命令（以 / 开头）
-                if cmd.starts_with('/') {
-                    self.handle_builtin_command(&cmd)?;
+            if cmd.is_empty() {
+                // 空输入按 Enter：发送空行到服务器（`more` 等分页器靠空行翻页，
+                // 与 zMUD 等客户端行为一致）。不输出 "> " 回显，也不走别名/内置命令解析。
+                if let Err(e) = send_input(&self.manager, &self.logger, "") {
+                    self.terminal.append_output(&format!("[错误] {}", e))?;
+                }
+                return Ok(());
+            }
+            self.terminal
+                .append_output(&format!("> \x1b[38;2;255;235;59m{}\x1b[0m", cmd))?;
+            // 处理内置命令（以 / 开头）
+            if cmd.starts_with('/') {
+                self.handle_builtin_command(&cmd)?;
+            } else {
+                // 检查是否包含分号，如果有则拆分处理
+                let commands = if cmd.contains(';') {
+                    split_commands(&cmd)
                 } else {
-                    // 检查是否包含分号，如果有则拆分处理
-                    let commands = if cmd.contains(';') {
-                        split_commands(&cmd)
+                    vec![cmd]
+                };
+
+                // 逐条处理命令
+                for single_cmd in commands {
+                    // 先尝试别名匹配
+                    let fg_id = self.manager.foreground_id;
+                    let alias_handled = if let Some(engine) = self
+                        .manager
+                        .get_by_id(fg_id)
+                        .and_then(|s| s.lua_engine.as_ref())
+                    {
+                        let handled = engine.process_input(&single_cmd);
+                        if handled {
+                            let commands = engine.drain_commands();
+                            self.send_lua_commands(fg_id, commands)?;
+                            self.drain_lua_logs(fg_id)?;
+                        } else {
+                            self.drain_lua_logs(fg_id)?;
+                        }
+                        handled
                     } else {
-                        vec![cmd]
+                        false
                     };
 
-                    // 逐条处理命令
-                    for single_cmd in commands {
-                        // 先尝试别名匹配
-                        let fg_id = self.manager.foreground_id;
-                        let alias_handled = if let Some(engine) = self
-                            .manager
-                            .get_by_id(fg_id)
-                            .and_then(|s| s.lua_engine.as_ref())
-                        {
-                            let handled = engine.process_input(&single_cmd);
-                            if handled {
-                                let commands = engine.drain_commands();
-                                self.send_lua_commands(fg_id, commands)?;
-                                self.drain_lua_logs(fg_id)?;
-                            } else {
-                                self.drain_lua_logs(fg_id)?;
-                            }
-                            handled
-                        } else {
-                            false
-                        };
-
-                        if !alias_handled {
-                            // 无别名匹配，发送到前台连接
-                            if let Some(fg) = self.manager.get_by_id(self.manager.foreground_id) {
-                                self.logger.log_command(&fg.name, &single_cmd);
-                            }
-                            if let Err(e) = self.manager.send_to_foreground(&single_cmd) {
-                                self.terminal.append_output(&format!("[错误] {}", e))?;
-                            }
+                    if !alias_handled {
+                        // 无别名匹配，发送到前台连接
+                        if let Err(e) = send_input(&self.manager, &self.logger, &single_cmd) {
+                            self.terminal.append_output(&format!("[错误] {}", e))?;
                         }
                     }
                 }
@@ -258,38 +262,46 @@ impl App {
                 // ===== 阶段 2：显示 + 回看缓冲（按 omit 标志逐行决定）=====
                 // omit_from_output=true 的行：跳过 output_lines 入栈 + 跳过终端显示
                 // 日志文件不受 omit_from_output 影响（MUSHclient 语义，omit_from_log 才影响日志）
-
-                for (i, part) in data.split_inclusive('\n').enumerate() {
-                    let trimmed = part.trim_end_matches(['\r', '\n']);
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-
-                    let omitted = omit_flags.get(i).copied().unwrap_or(false);
-                    if omitted {
-                        continue;
-                    }
-                    // 服务端可能下发 ESC[2J（conhost 执行为整屏上滚）等危险转义序列，
-                    // 原样渲染会物理顶出状态栏造成布局永久错位；入回看缓冲/渲染前过滤（保留 SGR 颜色）
-                    let safe = crate::ui::terminal::strip_unsafe_escapes(trimmed);
-                    // 路由：
-                    //  - 前台节流：走 buffer_throttle_line，与 [Lua] 节流共用同一入档实现，
-                    //    从结构上保证不变量「凡进 pending_data 必已在 output_lines 有副本」——
-                    //    这正是 switch_foreground 可安全丢弃 pending 的前提。单测锁定该 helper。
-                    //  - 其余（后台任意模式 / 前台实时）：仅入 output_lines；前台实时额外立即渲染。
-                    let is_fg = id == self.manager.foreground_id;
-                    if is_fg && !is_realtime {
-                        if let Some(session) = self.manager.get_mut_by_id(id) {
-                            buffer_throttle_line(session, safe, max_lines);
+                let is_fg = id == self.manager.foreground_id;
+                if is_fg && is_realtime {
+                    // 前台实时：事件内合帧——一次性收集本事件的可显示行，
+                    // 入档后批量 append，一个 Data 事件最多一次重绘
+                    //（再经 Terminal 帧门限频，抢线风暴下重绘封顶 ~20fps）。
+                    let batch = collect_realtime_lines(&data, &omit_flags);
+                    if let Some(session) = self.manager.get_mut_by_id(id) {
+                        for line in &batch {
+                            session.output_lines.push(line.clone());
                         }
-                    } else {
-                        // 滚动回看缓冲
-                        if let Some(session) = self.manager.get_mut_by_id(id) {
-                            session.output_lines.push(safe.clone());
+                    }
+                    if !batch.is_empty() {
+                        self.terminal.append_output_batch(&batch)?;
+                    }
+                } else {
+                    for (i, part) in data.split_inclusive('\n').enumerate() {
+                        let trimmed = part.trim_end_matches(['\r', '\n']);
+                        if trimmed.is_empty() {
+                            continue;
                         }
-                        // 仅前台实时逐行追加（支持逐行 omit）
+
+                        let omitted = omit_flags.get(i).copied().unwrap_or(false);
+                        if omitted {
+                            continue;
+                        }
+                        // 服务端可能下发 ESC[2J（conhost 执行为整屏上滚）等危险转义序列，
+                        // 原样渲染会物理顶出状态栏造成布局永久错位；入回看缓冲/渲染前过滤（保留 SGR 颜色）
+                        let safe = crate::ui::terminal::strip_unsafe_escapes(trimmed);
+                        // 路由：
+                        //  - 前台节流：走 buffer_throttle_line，与 [Lua] 节流共用同一入档实现，
+                        //    从结构上保证不变量「凡进 pending_data 必已在 output_lines 有副本」——
+                        //    这正是 switch_foreground 可安全丢弃 pending 的前提。单测锁定该 helper。
+                        //  - 后台（任意模式）：仅入 output_lines，不渲染。
                         if is_fg {
-                            self.terminal.append_output(&safe)?;
+                            if let Some(session) = self.manager.get_mut_by_id(id) {
+                                buffer_throttle_line(session, safe, max_lines);
+                            }
+                        } else if let Some(session) = self.manager.get_mut_by_id(id) {
+                            // 滚动回看缓冲
+                            session.output_lines.push(safe);
                         }
                     }
                 }
@@ -320,14 +332,18 @@ impl App {
                             }
                         }
                     } else {
-                        for msg in pending_lua_logs {
-                            let formatted = format!("\x1b[36m[Lua] {}\x1b[0m", msg);
-                            // 保存到 session 的 output_lines，切换 session 时不会丢失
-                            if let Some(session) = self.manager.get_mut_by_id(id) {
-                                session.output_lines.push(formatted.clone());
+                        // 实时：事件内合帧，先入档再批量 append（一批日志最多一次重绘）
+                        let batch: Vec<String> = pending_lua_logs
+                            .into_iter()
+                            .map(|msg| format!("\x1b[36m[Lua] {}\x1b[0m", msg))
+                            .collect();
+                        // 保存到 session 的 output_lines，切换 session 时不会丢失
+                        if let Some(session) = self.manager.get_mut_by_id(id) {
+                            for line in &batch {
+                                session.output_lines.push(line.clone());
                             }
-                            self.terminal.append_output(&formatted)?;
                         }
+                        self.terminal.append_output_batch(&batch)?;
                         // 限制回看缓冲区大小
                         if let Some(session) = self.manager.get_mut_by_id(id) {
                             if session.output_lines.len() > max_lines {
@@ -630,6 +646,17 @@ impl App {
     }
 }
 
+/// 向当前前台连接发送一条用户命令，并记录命令日志。
+///
+/// 空字符串同样走发送通道（会话写任务会补上 `\r\n`）：MUD 分页器（`more` 等）
+/// 需要空行翻页。无前台连接/未连接时返回发送错误，由调用方决定是否展示。
+fn send_input(manager: &ConnectionManager, logger: &Logger, cmd: &str) -> Result<(), String> {
+    if let Some(fg) = manager.get_by_id(manager.foreground_id) {
+        logger.log_command(&fg.name, cmd);
+    }
+    manager.send_to_foreground(cmd)
+}
+
 /// 把一行（或多行）系统消息压入 session 回看缓冲，并按 cap 从头裁剪。
 ///
 /// 裁剪逻辑与上方处理服务端数据、Lua 日志的既有实现保持一致（`scroll_buffer`）。
@@ -669,9 +696,69 @@ pub(super) fn buffer_throttle_line(
     session.render_dirty = true;
 }
 
+/// 前台实时合帧收集：把下行数据按行拆分、修剪，剔除空行与 omit 抑制行，
+/// 过滤危险转义序列（保留 SGR 颜色），按原顺序返回待显示行列表。
+/// 与阶段 2 节流/后台分支共用同一套行过滤规则，由单测锁定。
+pub(super) fn collect_realtime_lines(data: &str, omit_flags: &[bool]) -> Vec<String> {
+    data.split_inclusive('\n')
+        .enumerate()
+        .filter_map(|(i, part)| {
+            let trimmed = part.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() || omit_flags.get(i).copied().unwrap_or(false) {
+                return None;
+            }
+            Some(crate::ui::terminal::strip_unsafe_escapes(trimmed))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::push_session_output_capped;
+    use super::{collect_realtime_lines, push_session_output_capped, send_input};
+    use crate::config::ConnectionConfig;
+    use crate::connection::ConnectionManager;
+    use crate::log::Logger;
+    use tokio::sync::mpsc;
+
+    /// 空输入按 Enter 也必须进入发送通道（供 more 等分页器翻页），不能被 "空命令不发送" 过滤。
+    /// 同时验证空命令也会写入 [CMD] 日志，且同一通道下的普通命令不受影响。
+    #[test]
+    fn test_send_input_blank_line_reaches_session_and_logs() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let logger = Logger::new(dir.path().to_str().unwrap(), 5);
+
+        let mut mgr = ConnectionManager::new();
+        let cfg = ConnectionConfig {
+            name: "test".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            ..Default::default()
+        };
+        let id = mgr.add_connection(&cfg).unwrap();
+        let (tx, mut rx) = mpsc::channel::<String>(4);
+        mgr.get_mut_by_id(id).unwrap().send_tx = Some(tx);
+
+        send_input(&mgr, &logger, "").unwrap();
+        assert_eq!(rx.try_recv().unwrap(), "", "空 Enter 应产生一条空命令入队");
+
+        send_input(&mgr, &logger, "look").unwrap();
+        assert_eq!(rx.try_recv().unwrap(), "look", "普通命令行为不变");
+
+        let content = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default())
+            .find(|c| c.contains("[CMD]"))
+            .expect("应生成包含 [CMD] 的日志文件");
+        assert!(
+            content.lines().any(|l| l.trim_end().ends_with("[CMD]")),
+            "空命令应落一条 [CMD] 日志: {}",
+            content
+        );
+        assert!(content
+            .lines()
+            .any(|l| l.trim_end().ends_with("[CMD] look")));
+    }
 
     #[test]
     fn test_push_session_output_capped_appends() {
@@ -707,5 +794,28 @@ mod tests {
         let mut lines = vec!["保留".to_string()];
         push_session_output_capped(&mut lines, "", 5000);
         assert_eq!(lines, vec!["保留"], "空文本不得压入空行");
+    }
+
+    #[test]
+    fn test_collect_realtime_lines_filters_omit_and_empty_keeps_order() {
+        // 行索引与 omit_flags 对齐：l2 被 omit，空行无论标志如何都剔除
+        let data = "l1\nl2\n\nl4\n";
+        let omit = vec![false, true, false, false];
+        let got = collect_realtime_lines(data, &omit);
+        assert_eq!(got, vec!["l1", "l4"]);
+    }
+
+    #[test]
+    fn test_collect_realtime_lines_strips_unsafe_keeps_sgr() {
+        // 危险序列剔除、SGR 保留；omit_flags 短于行数时缺省不抑制；CRLF 修剪
+        let data = "\x1b[32mok\x1b[2J\x1b[0m\n第二行\r\n";
+        let got = collect_realtime_lines(data, &[]);
+        assert_eq!(got, vec!["\x1b[32mok\x1b[0m", "第二行"]);
+    }
+
+    #[test]
+    fn test_collect_realtime_lines_all_omitted_yields_empty() {
+        let got = collect_realtime_lines("a\nb\n", &[true, true]);
+        assert!(got.is_empty(), "全 omit 时不得产生空批量重绘");
     }
 }

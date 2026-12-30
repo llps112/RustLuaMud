@@ -1528,6 +1528,64 @@ impl TerminalState {
     }
 }
 
+/// 实时渲染最小帧间隔（毫秒）：输出区重绘频率封顶 20fps。
+/// 抢线等高频下行场景下，逐行全屏重绘会把转义序列风暴灌给 tmux server
+/// （单线程），拖慢所有 session；帧门把重绘次数与行数解耦。
+/// 不做配置项：避免 example.toml 模板防漂移守卫连锁，50ms 对文本 MUD 视觉无感。
+/// 注：节流模式配置 render_interval < 50ms 时，handle_render_tick 的合并刷新
+/// 同样被封顶 20fps（内容不丢，仅显示节奏受限，方向上是改善）。
+const FRAME_MIN_INTERVAL_MS: u64 = 50;
+
+/// 帧率门（纯状态机，不涉及 IO，便于单测注入时间）。
+/// 语义：内容永远立即入缓冲（push_output），只有「画到终端」这一步被限频；
+/// 窗口内到达的行置 dirty，由主循环每拍 flush_pending_frame 在窗口到期后补画。
+struct FrameGate {
+    /// 有已入缓冲但尚未画到终端的内容
+    dirty: bool,
+    /// 上一次实际重绘输出区的时刻
+    last_draw: std::time::Instant,
+}
+
+impl FrameGate {
+    fn new() -> Self {
+        Self {
+            dirty: false,
+            last_draw: std::time::Instant::now(),
+        }
+    }
+
+    /// 距上一帧是否已达最小间隔（允许立即重绘）
+    fn may_draw(&self, now: std::time::Instant) -> bool {
+        now.duration_since(self.last_draw)
+            >= std::time::Duration::from_millis(FRAME_MIN_INTERVAL_MS)
+    }
+
+    /// 记录一次实际重绘：清待刷标志并刷新帧时间戳
+    fn mark_drawn(&mut self, now: std::time::Instant) {
+        self.dirty = false;
+        self.last_draw = now;
+    }
+
+    /// 窗口内不重绘，仅登记待刷
+    fn mark_pending(&mut self) {
+        self.dirty = true;
+    }
+
+    /// 是否应冲刷待刷帧（有待刷内容且窗口已到期）
+    fn should_flush(&self, now: std::time::Instant) -> bool {
+        self.dirty && self.may_draw(now)
+    }
+
+    /// 待刷帧的到期时刻（仅有待刷内容时返回 Some）
+    fn pending_deadline(&self) -> Option<std::time::Instant> {
+        if self.dirty {
+            Some(self.last_draw + std::time::Duration::from_millis(FRAME_MIN_INTERVAL_MS))
+        } else {
+            None
+        }
+    }
+}
+
 /// 终端 UI 渲染器（持有 TerminalState + IO 渲染）
 pub struct Terminal {
     state: TerminalState,
@@ -1535,6 +1593,8 @@ pub struct Terminal {
     /// conhost 对窗口缩放的 reflow/滚动可能晚于首次重绘发生，
     /// 由主循环周期性 `sync_size_if_changed()` 消费该标志补画一次。
     pending_post_resize_refresh: bool,
+    /// 实时路径帧率门：限制输出区重绘频率，内容入缓冲不受影响
+    frame: FrameGate,
 }
 
 impl Terminal {
@@ -1585,6 +1645,7 @@ impl Terminal {
         Ok(Self {
             state: TerminalState::new(width, height),
             pending_post_resize_refresh: false,
+            frame: FrameGate::new(),
         })
     }
 
@@ -1630,6 +1691,7 @@ impl Terminal {
         #[cfg(windows)]
         pin_viewport_top();
         self.refresh_all(&mut stdout)?;
+        self.frame.mark_drawn(std::time::Instant::now());
         // 启动首帧的写入自身可能触发 conhost 滚动（如末行写入升级换行），
         // 标记延迟二次全屏重绘，由主循环周期性同步时补画（约 1 秒内）
         self.pending_post_resize_refresh = true;
@@ -1899,12 +1961,55 @@ impl Terminal {
         self.queue_lua_bar(stdout)
     }
 
-    /// 追加一行输出（仅刷新输出区 + 输入行，不重绘状态栏避免闪烁）
+    /// 追加一行输出（仅刷新输出区 + 输入行，不重绘状态栏避免闪烁）。
+    /// 内容立即入缓冲；实际重绘经帧门限频，窗口内到达的行由
+    /// 主循环每拍 `flush_pending_frame` 在窗口到期后补画（最坏 ~50ms）。
     pub fn append_output(&mut self, line: &str) -> io::Result<()> {
         self.state.push_output(line);
-        let mut stdout = io::stdout();
-        self.refresh_output_area(&mut stdout)?;
+        self.schedule_frame()
+    }
+
+    /// 批量追加输出行：逐条入缓冲后只走一次帧门判定，
+    /// 一个 Data 事件/一批 Lua 日志最多触发一次重绘（事件内合帧）。
+    /// 状态结果与逐行 append_output 完全等价（push_output 逐行处理颜色继承）。
+    pub fn append_output_batch(&mut self, lines: &[String]) -> io::Result<()> {
+        for line in lines {
+            self.state.push_output(line);
+        }
+        self.schedule_frame()
+    }
+
+    /// 帧门调度：窗口到期则立即重绘，否则仅登记待刷
+    fn schedule_frame(&mut self) -> io::Result<()> {
+        let now = std::time::Instant::now();
+        if self.frame.may_draw(now) {
+            let mut stdout = io::stdout();
+            self.refresh_output_area(&mut stdout)?;
+            self.frame.mark_drawn(now);
+        } else {
+            self.frame.mark_pending();
+        }
         Ok(())
+    }
+
+    /// 冲刷待刷帧：有待刷内容且距上一帧已达最小间隔时重绘一次；否则 no-op。
+    /// 主循环每拍顺手调用；时效保证由 select! 的帧门自驱动唤醒分支
+    ///（pending_frame_deadline + sleep_until）结构性提供，不依赖 Lua 定时器
+    /// 轮询等旁路唤醒源，无会话/daemon 场景同样最坏 ~50ms 内冲刷。
+    pub fn flush_pending_frame(&mut self) -> io::Result<()> {
+        let now = std::time::Instant::now();
+        if self.frame.should_flush(now) {
+            let mut stdout = io::stdout();
+            self.refresh_output_area(&mut stdout)?;
+            self.frame.mark_drawn(now);
+        }
+        Ok(())
+    }
+
+    /// 待刷帧的到期时刻（仅有待刷内容时返回 Some）。
+    /// 供主循环武装 sleep_until 唤醒：dirty 时才生效，空闲零开销。
+    pub fn pending_frame_deadline(&self) -> Option<std::time::Instant> {
+        self.frame.pending_deadline()
     }
 
     /// 绘制输入行
@@ -1953,6 +2058,8 @@ impl Terminal {
         let mut stdout = io::stdout();
         if needs_output_redraw {
             let _ = self.refresh_output_area(&mut stdout);
+            // 翻页等立即重绘已呈现最新缓冲，清待刷标志避免主循环补重复帧
+            self.frame.mark_drawn(std::time::Instant::now());
         } else {
             let _ = self.draw_input_line(&mut stdout);
             let _ = stdout.flush();
@@ -1977,6 +2084,7 @@ impl Terminal {
         #[cfg(windows)]
         pin_viewport_top();
         let _ = self.refresh_all(&mut io::stdout());
+        self.frame.mark_drawn(std::time::Instant::now());
         // conhost 的 reflow/滚动可能晚于本次重绘发生，标记延迟二次全屏重绘，
         // 由主循环周期性调用 sync_size_if_changed() 时消费（约 1 秒内补画）
         self.pending_post_resize_refresh = true;
@@ -2001,6 +2109,7 @@ impl Terminal {
         if self.pending_post_resize_refresh {
             self.pending_post_resize_refresh = false;
             self.refresh_all(&mut io::stdout())?;
+            self.frame.mark_drawn(std::time::Instant::now());
         }
         let (raw_w, raw_h) = terminal::size()?;
         let changed = needs_resize(self.state.width, self.state.height, raw_w, raw_h);
@@ -2018,6 +2127,8 @@ impl Terminal {
         self.state.scroll_offset = 0; // 切换时回到最新输出
         let mut stdout = io::stdout();
         self.refresh_all(&mut stdout)?;
+        // 全量铺屏已呈现最新缓冲，清待刷标志避免切换后补重复帧
+        self.frame.mark_drawn(std::time::Instant::now());
         Ok(())
     }
 
@@ -2135,6 +2246,91 @@ impl Terminal {
 mod tests {
     #![allow(clippy::field_reassign_with_default)]
     use super::*;
+
+    #[test]
+    fn test_frame_gate_window_defers_then_flushes() {
+        let mut g = FrameGate::new();
+        let t0 = g.last_draw;
+        // 窗口内：不允许重绘，仅登记待刷；到期前 flush 不触发
+        let t1 = t0 + std::time::Duration::from_millis(FRAME_MIN_INTERVAL_MS - 1);
+        assert!(!g.may_draw(t1));
+        g.mark_pending();
+        assert!(g.dirty);
+        assert!(!g.should_flush(t1));
+        // 窗口到期：允许冲刷；画完后 dirty 清零、时间戳前移
+        let t2 = t0 + std::time::Duration::from_millis(FRAME_MIN_INTERVAL_MS);
+        assert!(g.may_draw(t2));
+        assert!(g.should_flush(t2));
+        g.mark_drawn(t2);
+        assert!(!g.dirty);
+        assert_eq!(g.last_draw, t2);
+        assert!(!g.should_flush(t2 + std::time::Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn test_frame_gate_no_dirty_no_flush() {
+        let g = FrameGate::new();
+        let later = g.last_draw + std::time::Duration::from_secs(1);
+        assert!(g.may_draw(later));
+        assert!(!g.should_flush(later), "无待刷内容时窗口到期也不得重绘");
+    }
+
+    #[test]
+    fn test_frame_gate_pending_deadline() {
+        // 待刷截止时间 = 上一帧 + 最小间隔；无待刷时 None（主循环不武装定时器）
+        let mut g = FrameGate::new();
+        let t0 = g.last_draw;
+        assert!(g.pending_deadline().is_none());
+        g.mark_pending();
+        assert_eq!(
+            g.pending_deadline(),
+            Some(t0 + std::time::Duration::from_millis(FRAME_MIN_INTERVAL_MS))
+        );
+        let t2 = t0 + std::time::Duration::from_millis(FRAME_MIN_INTERVAL_MS);
+        g.mark_drawn(t2);
+        assert!(g.pending_deadline().is_none(), "画完后必须解除武装");
+    }
+
+    #[test]
+    fn test_frame_gate_multiple_pending_coalesce_to_one_frame() {
+        // 窗口内多次到达只累积为一个待刷标志，不改变帧时间戳；
+        // 到期后一次 mark_drawn 即全部呈现（内容已在缓冲，重绘是全屏的）
+        let mut g = FrameGate::new();
+        let t0 = g.last_draw;
+        for ms in [1, 10, 30, 49] {
+            let t = t0 + std::time::Duration::from_millis(ms);
+            assert!(!g.may_draw(t));
+            g.mark_pending();
+        }
+        assert_eq!(g.last_draw, t0, "登记待刷不得挪动帧时间戳");
+        let t2 = t0 + std::time::Duration::from_millis(FRAME_MIN_INTERVAL_MS);
+        assert!(g.should_flush(t2));
+        g.mark_drawn(t2);
+        assert!(!g.dirty);
+    }
+
+    #[test]
+    fn test_push_output_per_line_vs_combined_equivalence() {
+        // 批量 append_output_batch 逐条 push_output；节流路径则把多行合并为
+        // 单个含 \n 的串一次 push。两种形态的终态（缓冲内容 + 颜色继承）
+        // 必须一致，覆盖：空行、纯 ANSI 行、CRLF、多行串、CJK 混排。
+        let lines = vec![
+            "\x1b[32m绿色行\x1b[0m".to_string(),
+            "继承色行".to_string(),
+            String::new(),
+            "\x1b[31m".to_string(),
+            "中文混排 abc".to_string(),
+            "a\r\nb\r\n".to_string(),
+        ];
+        let mut per_line = TerminalState::new(80, 24);
+        for l in &lines {
+            per_line.push_output(l);
+        }
+        let mut combined = TerminalState::new(80, 24);
+        combined.push_output(&lines.join("\n"));
+        assert_eq!(per_line.output_lines, combined.output_lines);
+        assert_eq!(per_line.last_ansi_sgr, combined.last_ansi_sgr);
+    }
 
     #[test]
     fn test_strip_unsafe_escapes_keeps_plain_text() {

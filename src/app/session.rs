@@ -830,6 +830,8 @@ impl App {
                 .unwrap_or(false);
         // 预取 cap：下面对 self.manager 可变借用期间不能再读 self.config 字段，先取出为局部量
         let cap = self.config.general.scroll_buffer;
+        // 实时前台：事件内合帧收集，循环结束后一次入档 + 批量 append
+        let mut realtime_batch: Vec<String> = Vec::new();
         for msg in logs {
             // 日志写入文件（剥离 ANSI 码），经统一分类入口（与触发器路径一致）
             let clean = crate::ui::AnsiParser::strip_ansi(&msg);
@@ -847,18 +849,23 @@ impl App {
                         );
                     }
                 } else {
-                    // 保存到 session 的 output_lines，切换 session 时不会丢失
-                    if let Some(s) = self.manager.get_mut_by_id(session_id) {
-                        s.output_lines.push(format!("\x1b[36m[Lua] {}\x1b[0m", msg));
-                    }
-                    self.terminal
-                        .append_output(&format!("\x1b[36m[Lua] {}\x1b[0m", msg))?;
+                    realtime_batch.push(format!("\x1b[36m[Lua] {}\x1b[0m", msg));
                 }
             }
         }
-        // 面板更新需在日志输出前处理，确保 append_output 触发渲染时面板已是最新状态
-        // 实时模式：先 drain 面板再 append，refesh_output_area 使用正确面板数据
-        // 缓冲模式：先 drain 面板再加 pending，handle_render_tick 刷新时使用正确面板数据
+        if !realtime_batch.is_empty() {
+            // 保存到 session 的 output_lines，切换 session 时不会丢失
+            if let Some(s) = self.manager.get_mut_by_id(session_id) {
+                for line in &realtime_batch {
+                    s.output_lines.push(line.clone());
+                }
+            }
+            self.terminal.append_output_batch(&realtime_batch)?;
+        }
+        // 面板更新在输出之后排空：实时模式多数帧落入帧门待刷窗口，
+        // 主循环冲刷时面板已是最新；窗口到期立即绘制的那一帧与旧逐行
+        // append 行为一致（用当时面板状态）。节流模式由 handle_render_tick
+        // 刷新 pending，同样使用最新面板。
         self.drain_lua_panels(session_id);
         Ok(())
     }

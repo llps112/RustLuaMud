@@ -287,6 +287,12 @@ impl App {
 
         // 主事件循环
         while self.running {
+            // 帧门冲刷：实时路径窗口内到达的行只置待刷标志，每拍顺手检查一次；
+            // 时效保证由下方帧门自驱动唤醒分支结构性提供，不依赖旁路唤醒源
+            self.terminal.flush_pending_frame()?;
+            // select 前取待刷截止时刻快照（局部量，避免分支 future 借用 self）：
+            // 有待刷时武装 sleep_until，空闲时永不就绪、零开销
+            let frame_deadline = self.terminal.pending_frame_deadline();
             tokio::select! {
                 // 处理终端键盘事件（daemon 模式下永不就绪）
                 Some(Ok(event)) = async {
@@ -343,6 +349,18 @@ impl App {
                 // 处理渲染刷新请求
                 Some(req) = self.render_tick_rx.recv() => {
                     self.handle_render_tick(req.session_id)?;
+                }
+
+                // 帧门自驱动唤醒：有待刷帧时睡到截止时刻即冲刷。
+                // 不依赖 Lua 定时器轮询/size_poll 等旁路唤醒源，
+                // 无会话（内置命令输出）与 daemon 场景同样最坏 ~50ms 内呈现
+                _ = async {
+                    match frame_deadline {
+                        Some(d) => tokio::time::sleep_until(d.into()).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.terminal.flush_pending_frame()?;
                 }
 
                 // 尺寸兜底轮询（daemon 模式下永不就绪）
